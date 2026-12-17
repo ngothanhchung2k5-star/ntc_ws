@@ -37,6 +37,7 @@ class APFNode(Node):
         self.declare_parameter("max_obs_range", 1.15)
         self.declare_parameter("scan_timeout_sec", 0.6)
         self.declare_parameter("odom_timeout_sec", 0.5)
+        self.declare_parameter("tf_fallback_tolerance_sec", 0.05)
 
         self.declare_parameter("k_att", 1.85)
         self.declare_parameter("k_rep", 0.90)
@@ -62,6 +63,9 @@ class APFNode(Node):
         self.max_obs_range = float(self.get_parameter("max_obs_range").value)
         self.scan_timeout_sec = max(float(self.get_parameter("scan_timeout_sec").value), 0.2)
         self.odom_timeout_sec = max(float(self.get_parameter("odom_timeout_sec").value), 0.1)
+        self.tf_fallback_tolerance_sec = max(
+            float(self.get_parameter("tf_fallback_tolerance_sec").value), 0.0
+        )
 
         self.controller = APFController(
             k_att=float(self.get_parameter("k_att").value),
@@ -89,6 +93,8 @@ class APFNode(Node):
 
         self.latest_scan: Optional[LaserScan] = None
         self.latest_odom_pose: Optional[Tuple[float, float, float]] = None
+        self.latest_odom_stamp: Optional[Time] = None
+        self.odom_error_reason: Optional[str] = None
         self.last_scan_rx_time: Optional[Time] = None
         self.last_odom_rx_time: Optional[Time] = None
 
@@ -110,10 +116,39 @@ class APFNode(Node):
         self.last_scan_rx_time = self.get_clock().now()
 
     def _on_odom(self, msg: Odometry) -> None:
+        now = self.get_clock().now()
+        if msg.header.frame_id.strip() != self.odom_frame or msg.child_frame_id.strip() != self.base_frame:
+            self.latest_odom_pose = None
+            self.latest_odom_stamp = None
+            self.odom_error_reason = "APF STOP: Odometry frame mismatch"
+            return
+
+        if msg.header.stamp.sec == 0 and msg.header.stamp.nanosec == 0:
+            self.latest_odom_pose = None
+            self.latest_odom_stamp = None
+            self.odom_error_reason = "APF STOP: Odometry timestamp invalid"
+            return
+
         p = msg.pose.pose.position
         q = msg.pose.pose.orientation
+        vals = (p.x, p.y, p.z, q.x, q.y, q.z, q.w)
+        if not all(math.isfinite(v) for v in vals):
+            self.latest_odom_pose = None
+            self.latest_odom_stamp = None
+            self.odom_error_reason = "APF STOP: Odometry non-finite values"
+            return
+
+        norm_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+        if norm_sq < 0.5 or norm_sq > 1.5:
+            self.latest_odom_pose = None
+            self.latest_odom_stamp = None
+            self.odom_error_reason = "APF STOP: Odometry invalid quaternion"
+            return
+
         self.latest_odom_pose = (p.x, p.y, _quat_to_yaw(q.x, q.y, q.z, q.w))
-        self.last_odom_rx_time = self.get_clock().now()
+        self.latest_odom_stamp = Time.from_msg(msg.header.stamp)
+        self.last_odom_rx_time = now
+        self.odom_error_reason = None
 
     def _get_smooth_odom_pose(self) -> Optional[Tuple[float, float, float]]:
         return self.latest_odom_pose
@@ -123,21 +158,34 @@ class APFNode(Node):
     ) -> Optional[Tuple[float, float, float]]:
         if dst_frame == src_frame:
             return (0.0, 0.0, 0.0)
-        query_time = stamp if stamp is not None else Time()
-        try:
-            tf = self.tf_buffer.lookup_transform(
-                dst_frame, src_frame, query_time, timeout=Duration(seconds=0.0)
-            )
-        except TransformException:
-            if stamp is None:
-                return None
-            # Fallback to latest TF if scan timestamp is slightly ahead of EKF/TF cache
+        if stamp is None:
             try:
                 tf = self.tf_buffer.lookup_transform(
                     dst_frame, src_frame, Time(), timeout=Duration(seconds=0.0)
                 )
             except TransformException:
                 return None
+        else:
+            if stamp.nanoseconds <= 0:
+                return None
+            try:
+                tf = self.tf_buffer.lookup_transform(
+                    dst_frame, src_frame, stamp, timeout=Duration(seconds=0.0)
+                )
+            except TransformException:
+                try:
+                    tf = self.tf_buffer.lookup_transform(
+                        dst_frame, src_frame, Time(), timeout=Duration(seconds=0.0)
+                    )
+                except TransformException:
+                    return None
+                tf_stamp = Time.from_msg(tf.header.stamp)
+                if tf_stamp.nanoseconds <= 0:
+                    return None
+                dt_sec = abs(stamp.nanoseconds - tf_stamp.nanoseconds) / 1e9
+                if dt_sec > self.tf_fallback_tolerance_sec:
+                    return None
+
         tx = tf.transform.translation.x
         ty = tf.transform.translation.y
         r = tf.transform.rotation
@@ -183,34 +231,74 @@ class APFNode(Node):
             f"({self.goal_odom_xy[0]:.2f}, {self.goal_odom_xy[1]:.2f})"
         )
 
-    def _extract_obstacles_in_odom(self) -> Optional[List[Tuple[float, float]]]:
+    def _extract_obstacles_in_odom(
+        self, now: Time
+    ) -> Tuple[Optional[List[Tuple[float, float]]], Optional[str]]:
         scan = self.latest_scan
         if scan is None or not scan.ranges:
-            return None
+            return None, "APF STOP: Empty LaserScan"
 
-        scan_frame = scan.header.frame_id if scan.header.frame_id else self.base_frame
+        scan_frame = scan.header.frame_id.strip()
+        if not scan_frame:
+            return None, "APF STOP: LaserScan empty frame_id"
+
+        if scan.header.stamp.sec == 0 and scan.header.stamp.nanosec == 0:
+            return None, "APF STOP: LaserScan invalid timestamp"
+
         scan_time = Time.from_msg(scan.header.stamp)
+        stamp_age_ns = abs(now.nanoseconds - scan_time.nanoseconds)
+        if stamp_age_ns > int(self.scan_timeout_sec * 1e9):
+            return None, "APF STOP: LaserScan stale timestamp"
+
+        if (
+            not math.isfinite(scan.angle_min)
+            or not math.isfinite(scan.angle_max)
+            or not math.isfinite(scan.angle_increment)
+            or scan.angle_increment == 0.0
+            or (scan.angle_increment > 0.0 and scan.angle_max <= scan.angle_min)
+            or (scan.angle_increment < 0.0 and scan.angle_max >= scan.angle_min)
+        ):
+            return None, "APF STOP: LaserScan invalid angle metadata"
+
+        if (
+            not math.isfinite(scan.range_min)
+            or not math.isfinite(scan.range_max)
+            or scan.range_min < 0.0
+            or scan.range_max <= scan.range_min
+        ):
+            return None, "APF STOP: LaserScan invalid range metadata"
+
         tf_bo = self._lookup_2d_tf(self.odom_frame, scan_frame, stamp=scan_time)
         if tf_bo is None:
-            return None
+            return None, "APF STOP: LiDAR transform unavailable"
         sx, sy, syaw = tf_bo
 
         cy = math.cos(syaw)
         sy_sin = math.sin(syaw)
 
         obstacles: List[Tuple[float, float]] = []
+        valid_ray_count = 0
         angle = scan.angle_min
         inc = scan.angle_increment
         stride = self.scan_stride
+        min_valid = max(0.05, scan.range_min)
+        max_valid = min(self.max_obs_range, scan.range_max)
 
         for i, rng in enumerate(scan.ranges):
-            if i % stride == 0 and math.isfinite(rng) and 0.05 <= rng <= self.max_obs_range:
-                bx = rng * math.cos(angle)
-                by = rng * math.sin(angle)
-                obstacles.append((sx + cy * bx - sy_sin * by, sy + sy_sin * bx + cy * by))
+            if math.isinf(rng) and rng > 0.0:
+                valid_ray_count += 1
+            elif math.isfinite(rng) and rng >= 0.0:
+                valid_ray_count += 1
+                if i % stride == 0 and min_valid <= rng <= max_valid:
+                    bx = rng * math.cos(angle)
+                    by = rng * math.sin(angle)
+                    obstacles.append((sx + cy * bx - sy_sin * by, sy + sy_sin * bx + cy * by))
             angle += inc
 
-        return obstacles
+        if valid_ray_count == 0:
+            return None, "APF STOP: LaserScan all rays invalid"
+
+        return obstacles, None
 
     def _publish_stop(self) -> None:
         self.controller.reset()
@@ -241,8 +329,16 @@ class APFNode(Node):
             self._failsafe_stop("APF STOP: LaserScan timeout")
             return
 
-        if self.last_odom_rx_time is None or (now - self.last_odom_rx_time).nanoseconds > int(
-            self.odom_timeout_sec * 1e9
+        if self.odom_error_reason is not None:
+            self._failsafe_stop(self.odom_error_reason)
+            return
+
+        if (
+            self.last_odom_rx_time is None
+            or self.latest_odom_stamp is None
+            or (now - self.last_odom_rx_time).nanoseconds > int(self.odom_timeout_sec * 1e9)
+            or abs(now.nanoseconds - self.latest_odom_stamp.nanoseconds)
+            > int(self.odom_timeout_sec * 1e9)
         ):
             self._failsafe_stop("APF STOP: Odometry timeout")
             return
@@ -256,9 +352,9 @@ class APFNode(Node):
             self._failsafe_stop("APF STOP: Goal transform unavailable")
             return
 
-        obstacles = self._extract_obstacles_in_odom()
+        obstacles, scan_err = self._extract_obstacles_in_odom(now)
         if obstacles is None:
-            self._failsafe_stop("APF STOP: LiDAR transform unavailable")
+            self._failsafe_stop(scan_err or "APF STOP: LiDAR data unavailable")
             return
 
         self._last_stop_reason = None
