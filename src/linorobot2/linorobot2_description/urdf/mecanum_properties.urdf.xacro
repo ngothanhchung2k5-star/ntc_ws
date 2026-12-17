@@ -20,7 +20,7 @@
   <!-- <xacro:property name="wheel_mesh_file" value="file://$(find linorobot2_description)/meshes/tire.dae" /> -->
   
   <xacro:property name="laser_pose">
-    <origin xyz="-0.0475 0 0.125" rpy="0 0 0"/>
+    <origin xyz="-0.11 0 0.195" rpy="0 0 3.14159"/>
   </xacro:property>
 
   <xacro:property name="depth_sensor_pose">

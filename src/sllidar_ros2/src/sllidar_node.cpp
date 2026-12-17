@@ -181,7 +181,9 @@ class SLlidarNode : public rclcpp::Node
                 return false;
             }
         
-            ans=drv->startScan(0,1);
+            ans = scan_mode.empty()
+                ? drv->startScan(false, false, 0, nullptr)
+                : drv->startScan(0, 1);
             if (SL_IS_FAIL(ans)) {
                 RCLCPP_WARN(this->get_logger(), "Failed to start scan: %08x", ans);
             }

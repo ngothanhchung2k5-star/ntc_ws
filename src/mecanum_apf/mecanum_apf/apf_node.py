@@ -35,6 +35,8 @@ class APFNode(Node):
         self.declare_parameter("rate_hz", 30.0)
         self.declare_parameter("scan_stride", 2)
         self.declare_parameter("max_obs_range", 1.15)
+        self.declare_parameter("scan_timeout_sec", 0.6)
+        self.declare_parameter("odom_timeout_sec", 0.5)
 
         self.declare_parameter("k_att", 1.85)
         self.declare_parameter("k_rep", 0.90)
@@ -58,6 +60,8 @@ class APFNode(Node):
         rate_hz = max(float(self.get_parameter("rate_hz").value), 10.0)
         self.scan_stride = max(int(self.get_parameter("scan_stride").value), 1)
         self.max_obs_range = float(self.get_parameter("max_obs_range").value)
+        self.scan_timeout_sec = max(float(self.get_parameter("scan_timeout_sec").value), 0.2)
+        self.odom_timeout_sec = max(float(self.get_parameter("odom_timeout_sec").value), 0.1)
 
         self.controller = APFController(
             k_att=float(self.get_parameter("k_att").value),
@@ -85,49 +89,74 @@ class APFNode(Node):
 
         self.latest_scan: Optional[LaserScan] = None
         self.latest_odom_pose: Optional[Tuple[float, float, float]] = None
+        self.last_scan_rx_time: Optional[Time] = None
+        self.last_odom_rx_time: Optional[Time] = None
 
+        self.goal_frame: Optional[str] = None
+        self.goal_raw_xy: Optional[Tuple[float, float]] = None
+        self.goal_raw_yaw: Optional[float] = None
         self.goal_odom_xy: Optional[Tuple[float, float]] = None
         self.goal_odom_yaw: Optional[float] = None
         self.goal_active: bool = False
         self._last_log_time = self.get_clock().now()
+        self._last_stop_log_time = self.get_clock().now()
+        self._last_stop_reason: Optional[str] = None
 
         self.timer = self.create_timer(1.0 / rate_hz, self._on_timer)
         self.get_logger().info(f"APFNode ready (goal={goal_topic}, cmd_vel={cmd_vel_topic})")
 
     def _on_scan(self, msg: LaserScan) -> None:
         self.latest_scan = msg
+        self.last_scan_rx_time = self.get_clock().now()
 
     def _on_odom(self, msg: Odometry) -> None:
         p = msg.pose.pose.position
         q = msg.pose.pose.orientation
         self.latest_odom_pose = (p.x, p.y, _quat_to_yaw(q.x, q.y, q.z, q.w))
+        self.last_odom_rx_time = self.get_clock().now()
 
     def _get_smooth_odom_pose(self) -> Optional[Tuple[float, float, float]]:
-        if self.latest_odom_pose is not None:
-            return self.latest_odom_pose
-        try:
-            tf = self.tf_buffer.lookup_transform(
-                self.odom_frame, self.base_frame, Time(), timeout=Duration(seconds=0.0)
-            )
-            t = tf.transform.translation
-            r = tf.transform.rotation
-            return (t.x, t.y, _quat_to_yaw(r.x, r.y, r.z, r.w))
-        except TransformException:
-            return None
+        return self.latest_odom_pose
 
-    def _lookup_2d_tf(self, dst_frame: str, src_frame: str) -> Optional[Tuple[float, float, float]]:
+    def _lookup_2d_tf(
+        self, dst_frame: str, src_frame: str, stamp: Optional[Time] = None
+    ) -> Optional[Tuple[float, float, float]]:
         if dst_frame == src_frame:
             return (0.0, 0.0, 0.0)
+        query_time = stamp if stamp is not None else Time()
         try:
             tf = self.tf_buffer.lookup_transform(
-                dst_frame, src_frame, Time(), timeout=Duration(seconds=0.0)
+                dst_frame, src_frame, query_time, timeout=Duration(seconds=0.0)
             )
-            tx = tf.transform.translation.x
-            ty = tf.transform.translation.y
-            r = tf.transform.rotation
-            return (tx, ty, _quat_to_yaw(r.x, r.y, r.z, r.w))
         except TransformException:
-            return None
+            if stamp is None:
+                return None
+            # Fallback to latest TF if scan timestamp is slightly ahead of EKF/TF cache
+            try:
+                tf = self.tf_buffer.lookup_transform(
+                    dst_frame, src_frame, Time(), timeout=Duration(seconds=0.0)
+                )
+            except TransformException:
+                return None
+        tx = tf.transform.translation.x
+        ty = tf.transform.translation.y
+        r = tf.transform.rotation
+        return (tx, ty, _quat_to_yaw(r.x, r.y, r.z, r.w))
+
+    def _transform_goal_to_odom(self) -> bool:
+        if self.goal_frame is None or self.goal_raw_xy is None or self.goal_raw_yaw is None:
+            return False
+        tf_params = self._lookup_2d_tf(self.odom_frame, self.goal_frame)
+        if tf_params is None:
+            return False
+        gx, gy = self.goal_raw_xy
+        gyaw = self.goal_raw_yaw
+        tx, ty, tyaw = tf_params
+        cy = math.cos(tyaw)
+        sy = math.sin(tyaw)
+        self.goal_odom_xy = (tx + cy * gx - sy * gy, ty + sy * gx + cy * gy)
+        self.goal_odom_yaw = math.atan2(math.sin(gyaw + tyaw), math.cos(gyaw + tyaw))
+        return True
 
     def _on_goal(self, msg: PoseStamped) -> None:
         gx = msg.pose.position.x
@@ -136,36 +165,35 @@ class APFNode(Node):
         gyaw = _quat_to_yaw(q.x, q.y, q.z, q.w)
         src_frame = msg.header.frame_id if msg.header.frame_id else "map"
 
-        tf_params = self._lookup_2d_tf(self.odom_frame, src_frame)
-        if tf_params is None:
+        self.goal_frame = src_frame
+        self.goal_raw_xy = (gx, gy)
+        self.goal_raw_yaw = gyaw
+        if not self._transform_goal_to_odom():
+            self.goal_active = False
+            self._publish_stop()
             self.get_logger().warn(f"No TF from [{src_frame}] to [{self.odom_frame}] yet.")
             return
 
-        tx, ty, tyaw = tf_params
-        cy = math.cos(tyaw)
-        sy = math.sin(tyaw)
-        self.goal_odom_xy = (tx + cy * gx - sy * gy, ty + sy * gx + cy * gy)
-        self.goal_odom_yaw = math.atan2(math.sin(gyaw + tyaw), math.cos(gyaw + tyaw))
         self.goal_active = True
+        self._last_stop_reason = None
         self.controller.reset()
 
         self.get_logger().info(
-            f"Locked goal in [{self.odom_frame}]: ({self.goal_odom_xy[0]:.2f}, {self.goal_odom_xy[1]:.2f})"
+            f"Locked goal [{src_frame}] -> [{self.odom_frame}]: "
+            f"({self.goal_odom_xy[0]:.2f}, {self.goal_odom_xy[1]:.2f})"
         )
 
-    def _extract_obstacles_in_odom(
-        self, pose_odom: Tuple[float, float, float]
-    ) -> List[Tuple[float, float]]:
+    def _extract_obstacles_in_odom(self) -> Optional[List[Tuple[float, float]]]:
         scan = self.latest_scan
         if scan is None or not scan.ranges:
-            return []
+            return None
 
         scan_frame = scan.header.frame_id if scan.header.frame_id else self.base_frame
-        tf_bo = self._lookup_2d_tf(self.odom_frame, scan_frame)
-        if tf_bo is not None:
-            sx, sy, syaw = tf_bo
-        else:
-            sx, sy, syaw = pose_odom
+        scan_time = Time.from_msg(scan.header.stamp)
+        tf_bo = self._lookup_2d_tf(self.odom_frame, scan_frame, stamp=scan_time)
+        if tf_bo is None:
+            return None
+        sx, sy, syaw = tf_bo
 
         cy = math.cos(syaw)
         sy_sin = math.sin(syaw)
@@ -188,15 +216,52 @@ class APFNode(Node):
         self.controller.reset()
         self.cmd_pub.publish(Twist())
 
+    def _failsafe_stop(self, reason: str) -> None:
+        self._publish_stop()
+        now = self.get_clock().now()
+        if (
+            self._last_stop_reason != reason
+            or (now - self._last_stop_log_time).nanoseconds >= 1_000_000_000
+        ):
+            self._last_stop_reason = reason
+            self._last_stop_log_time = now
+            self.get_logger().warn(reason)
+
     def _on_timer(self) -> None:
-        if not self.goal_active or self.goal_odom_xy is None:
+        if not self.goal_active or self.goal_raw_xy is None:
+            return
+
+        now = self.get_clock().now()
+
+        if self.latest_scan is None or self.last_scan_rx_time is None:
+            self._failsafe_stop("APF STOP: No LaserScan received")
+            return
+
+        if (now - self.last_scan_rx_time).nanoseconds > int(self.scan_timeout_sec * 1e9):
+            self._failsafe_stop("APF STOP: LaserScan timeout")
+            return
+
+        if self.last_odom_rx_time is None or (now - self.last_odom_rx_time).nanoseconds > int(
+            self.odom_timeout_sec * 1e9
+        ):
+            self._failsafe_stop("APF STOP: Odometry timeout")
             return
 
         pose_odom = self._get_smooth_odom_pose()
         if pose_odom is None:
+            self._failsafe_stop("APF STOP: Robot pose unavailable")
             return
 
-        obstacles = self._extract_obstacles_in_odom(pose_odom)
+        if not self._transform_goal_to_odom() or self.goal_odom_xy is None:
+            self._failsafe_stop("APF STOP: Goal transform unavailable")
+            return
+
+        obstacles = self._extract_obstacles_in_odom()
+        if obstacles is None:
+            self._failsafe_stop("APF STOP: LiDAR transform unavailable")
+            return
+
+        self._last_stop_reason = None
         out = self.controller.compute(
             robot_pose=pose_odom,
             goal_xy=self.goal_odom_xy,

@@ -14,7 +14,14 @@ def generate_launch_description():
     use_sim_time = ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)
     base_frame = LaunchConfiguration('base_frame')
     scan_topic = LaunchConfiguration('scan_topic')
+    odom_topic = LaunchConfiguration('odom_topic')
     rviz = LaunchConfiguration('rviz')
+
+    default_map = os.path.join(
+        get_package_share_directory('linorobot2_navigation'),
+        'maps',
+        '22_10_c7.yaml',
+    )
 
     try:
         rviz_config = os.path.join(
@@ -30,12 +37,13 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             'map',
-            default_value='/home/ngothanhchung/linorobot2_ws/src/linorobot2/linorobot2_navigation/maps/22_10_c7.yaml',
+            default_value=default_map,
             description='Đường dẫn đầy đủ tới file map .yaml đã lưu',
         ),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('base_frame', default_value='base_footprint'),
-        DeclareLaunchArgument('scan_topic', default_value='scan'),
+        DeclareLaunchArgument('scan_topic', default_value='/scan'),
+        DeclareLaunchArgument('odom_topic', default_value='/odom'),
         DeclareLaunchArgument('rviz', default_value='true'),
 
         Node(
@@ -91,6 +99,9 @@ def generate_launch_description():
             output='screen',
             parameters=[{
                 'use_sim_time': use_sim_time,
+                'base_frame': base_frame,
+                'scan_topic': scan_topic,
+                'odom_topic': odom_topic,
                 'max_vel': 0.22,
                 'max_wz': 0.60,
                 'd_safe': 0.30,
