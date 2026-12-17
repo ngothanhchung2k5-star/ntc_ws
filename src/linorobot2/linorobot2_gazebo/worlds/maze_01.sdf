@@ -1,0 +1,403 @@
+<?xml version="1.0" ?>
+<sdf version="1.8">
+  <world name="maze_01">
+
+    <gravity>0 0 -9.8</gravity>
+
+    <physics name="default_physics" type="ode">
+      <max_step_size>0.01</max_step_size>
+      <real_time_factor>1</real_time_factor>
+      <real_time_update_rate>100</real_time_update_rate>
+    </physics>
+
+    <plugin filename="gz-sim-physics-system"
+            name="gz::sim::systems::Physics"/>
+
+    <plugin filename="gz-sim-user-commands-system"
+            name="gz::sim::systems::UserCommands"/>
+
+    <plugin filename="gz-sim-scene-broadcaster-system"
+            name="gz::sim::systems::SceneBroadcaster"/>
+
+    <plugin filename="gz-sim-sensors-system"
+            name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+
+    <light name="sun" type="directional">
+      <pose>0 0 10 0 0 0</pose>
+      <cast_shadows>true</cast_shadows>
+      <diffuse>0.8 0.8 0.8 1</diffuse>
+      <specular>0.2 0.2 0.2 1</specular>
+      <direction>-0.5 0.1 -0.9</direction>
+    </light>
+
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="ground">
+        <collision name="collision">
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>20 20</size>
+            </plane>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>20 20</size>
+            </plane>
+          </geometry>
+          <material>
+            <ambient>0.8 0.8 0.8 1</ambient>
+            <diffuse>0.8 0.8 0.8 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="maze_walls">
+      <static>true</static>
+      
+      <link name="outer_west">
+        <pose>-2.950 0.000 0.250 0 0 0</pose>
+
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.100 6.000 0.500</size>
+            </box>
+          </geometry>
+        </collision>
+
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.100 6.000 0.500</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.55 0.55 0.58 1</ambient>
+            <diffuse>0.65 0.65 0.68 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    
+      <link name="outer_east">
+        <pose>2.950 0.000 0.250 0 0 0</pose>
+
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.100 6.000 0.500</size>
+            </box>
+          </geometry>
+        </collision>
+
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.100 6.000 0.500</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.55 0.55 0.58 1</ambient>
+            <diffuse>0.65 0.65 0.68 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    
+      <link name="outer_south">
+        <pose>0.000 -2.950 0.250 0 0 0</pose>
+
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>6.000 0.100 0.500</size>
+            </box>
+          </geometry>
+        </collision>
+
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>6.000 0.100 0.500</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.55 0.55 0.58 1</ambient>
+            <diffuse>0.65 0.65 0.68 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    
+      <link name="outer_north">
+        <pose>0.000 2.950 0.250 0 0 0</pose>
+
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>6.000 0.100 0.500</size>
+            </box>
+          </geometry>
+        </collision>
+
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>6.000 0.100 0.500</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.55 0.55 0.58 1</ambient>
+            <diffuse>0.65 0.65 0.68 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    
+      <link name="barrier_1_left">
+        <pose>-2.650 -2.000 0.250 0 0 0</pose>
+
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.500 0.100 0.500</size>
+            </box>
+          </geometry>
+        </collision>
+
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.500 0.100 0.500</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.55 0.55 0.58 1</ambient>
+            <diffuse>0.65 0.65 0.68 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    
+      <link name="barrier_1_right">
+        <pose>0.650 -2.000 0.250 0 0 0</pose>
+
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>4.500 0.100 0.500</size>
+            </box>
+          </geometry>
+        </collision>
+
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>4.500 0.100 0.500</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.55 0.55 0.58 1</ambient>
+            <diffuse>0.65 0.65 0.68 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    
+      <link name="barrier_2_left">
+        <pose>-0.650 -1.000 0.250 0 0 0</pose>
+
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>4.500 0.100 0.500</size>
+            </box>
+          </geometry>
+        </collision>
+
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>4.500 0.100 0.500</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.55 0.55 0.58 1</ambient>
+            <diffuse>0.65 0.65 0.68 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    
+      <link name="barrier_2_right">
+        <pose>2.650 -1.000 0.250 0 0 0</pose>
+
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.500 0.100 0.500</size>
+            </box>
+          </geometry>
+        </collision>
+
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.500 0.100 0.500</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.55 0.55 0.58 1</ambient>
+            <diffuse>0.65 0.65 0.68 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    
+      <link name="barrier_3_left">
+        <pose>-2.650 0.000 0.250 0 0 0</pose>
+
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.500 0.100 0.500</size>
+            </box>
+          </geometry>
+        </collision>
+
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.500 0.100 0.500</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.55 0.55 0.58 1</ambient>
+            <diffuse>0.65 0.65 0.68 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    
+      <link name="barrier_3_right">
+        <pose>0.650 0.000 0.250 0 0 0</pose>
+
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>4.500 0.100 0.500</size>
+            </box>
+          </geometry>
+        </collision>
+
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>4.500 0.100 0.500</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.55 0.55 0.58 1</ambient>
+            <diffuse>0.65 0.65 0.68 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    
+      <link name="barrier_4_left">
+        <pose>-0.650 1.000 0.250 0 0 0</pose>
+
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>4.500 0.100 0.500</size>
+            </box>
+          </geometry>
+        </collision>
+
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>4.500 0.100 0.500</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.55 0.55 0.58 1</ambient>
+            <diffuse>0.65 0.65 0.68 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    
+      <link name="barrier_4_right">
+        <pose>2.650 1.000 0.250 0 0 0</pose>
+
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.500 0.100 0.500</size>
+            </box>
+          </geometry>
+        </collision>
+
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.500 0.100 0.500</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.55 0.55 0.58 1</ambient>
+            <diffuse>0.65 0.65 0.68 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    
+      <link name="barrier_5_left">
+        <pose>-2.650 2.000 0.250 0 0 0</pose>
+
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.500 0.100 0.500</size>
+            </box>
+          </geometry>
+        </collision>
+
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.500 0.100 0.500</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.55 0.55 0.58 1</ambient>
+            <diffuse>0.65 0.65 0.68 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    
+      <link name="barrier_5_right">
+        <pose>0.650 2.000 0.250 0 0 0</pose>
+
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>4.500 0.100 0.500</size>
+            </box>
+          </geometry>
+        </collision>
+
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>4.500 0.100 0.500</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.55 0.55 0.58 1</ambient>
+            <diffuse>0.65 0.65 0.68 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    
+    </model>
+
+  </world>
+</sdf>

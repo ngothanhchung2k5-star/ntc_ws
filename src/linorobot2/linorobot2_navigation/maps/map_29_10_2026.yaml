@@ -1,0 +1,7 @@
+image: map_29_10_2026.pgm
+mode: trinary
+resolution: 0.050
+origin: [-3.435, -3.052, 0]
+negate: 0
+occupied_thresh: 0.65
+free_thresh: 0.196

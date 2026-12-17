@@ -1,0 +1,36 @@
+# ROS2 / Catkin / Colcon build artifacts
+build/
+install/
+log/
+devel/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# C/C++ build artifacts
+*.o
+*.so
+*.a
+*.out
+CMakeFiles/
+CMakeCache.txt
+
+# Temporary, backup, and large files
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+.DS_Store
+*.bag
+*.db3
+*.mcap
+*.pcd
+*.ply
+*.zip
+*.tar.gz
+*.deb

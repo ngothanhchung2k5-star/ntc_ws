@@ -1,0 +1,250 @@
+import math
+from typing import List, Optional, Tuple
+
+import rclpy
+from geometry_msgs.msg import PoseStamped, Twist
+from nav_msgs.msg import Odometry
+from rclpy.duration import Duration
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
+from sensor_msgs.msg import LaserScan
+from tf2_ros import Buffer, TransformException, TransformListener
+
+from mecanum_apf.apf_controller import APFController
+
+
+def _quat_to_yaw(qx: float, qy: float, qz: float, qw: float) -> float:
+    siny_cosp = 2.0 * (qw * qz + qx * qy)
+    cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz)
+    return math.atan2(siny_cosp, cosy_cosp)
+
+
+class APFNode(Node):
+    """Predictive Omnidirectional APF node for Mecanum robots."""
+
+    def __init__(self) -> None:
+        super().__init__("apf_node")
+
+        self.declare_parameter("odom_frame", "odom")
+        self.declare_parameter("base_frame", "base_footprint")
+        self.declare_parameter("scan_topic", "/scan")
+        self.declare_parameter("goal_topic", "/goal_pose")
+        self.declare_parameter("cmd_vel_topic", "/cmd_vel")
+        self.declare_parameter("odom_topic", "/odom")
+        self.declare_parameter("rate_hz", 30.0)
+        self.declare_parameter("scan_stride", 2)
+        self.declare_parameter("max_obs_range", 1.15)
+
+        self.declare_parameter("k_att", 1.85)
+        self.declare_parameter("k_rep", 0.90)
+        self.declare_parameter("d_influence", 0.48)
+        self.declare_parameter("d_safe", 0.21)
+        self.declare_parameter("front_margin", 0.05)
+        self.declare_parameter("vortex_deg", 25.0)
+        self.declare_parameter("goal_tol", 0.10)
+        self.declare_parameter("max_vel", 0.42)
+        self.declare_parameter("max_wz", 0.85)
+        self.declare_parameter("kp_yaw", 1.05)
+        self.declare_parameter("cmd_alpha", 0.30)
+        self.declare_parameter("wz_alpha", 0.20)
+
+        self.odom_frame = str(self.get_parameter("odom_frame").value)
+        self.base_frame = str(self.get_parameter("base_frame").value)
+        scan_topic = str(self.get_parameter("scan_topic").value)
+        goal_topic = str(self.get_parameter("goal_topic").value)
+        cmd_vel_topic = str(self.get_parameter("cmd_vel_topic").value)
+        odom_topic = str(self.get_parameter("odom_topic").value)
+        rate_hz = max(float(self.get_parameter("rate_hz").value), 10.0)
+        self.scan_stride = max(int(self.get_parameter("scan_stride").value), 1)
+        self.max_obs_range = float(self.get_parameter("max_obs_range").value)
+
+        self.controller = APFController(
+            k_att=float(self.get_parameter("k_att").value),
+            k_rep=float(self.get_parameter("k_rep").value),
+            d_influence=float(self.get_parameter("d_influence").value),
+            d_safe=float(self.get_parameter("d_safe").value),
+            front_margin=float(self.get_parameter("front_margin").value),
+            vortex_deg=float(self.get_parameter("vortex_deg").value),
+            goal_tol=float(self.get_parameter("goal_tol").value),
+            max_vel=float(self.get_parameter("max_vel").value),
+            max_wz=float(self.get_parameter("max_wz").value),
+            kp_yaw=float(self.get_parameter("kp_yaw").value),
+            cmd_alpha=float(self.get_parameter("cmd_alpha").value),
+            wz_alpha=float(self.get_parameter("wz_alpha").value),
+        )
+
+        self.tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+
+        scan_qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.scan_sub = self.create_subscription(LaserScan, scan_topic, self._on_scan, scan_qos)
+        self.goal_sub = self.create_subscription(PoseStamped, goal_topic, self._on_goal, 10)
+        self.odom_sub = self.create_subscription(Odometry, odom_topic, self._on_odom, 10)
+        self.cmd_pub = self.create_publisher(Twist, cmd_vel_topic, 10)
+
+        self.latest_scan: Optional[LaserScan] = None
+        self.latest_odom_pose: Optional[Tuple[float, float, float]] = None
+
+        self.goal_odom_xy: Optional[Tuple[float, float]] = None
+        self.goal_odom_yaw: Optional[float] = None
+        self.goal_active: bool = False
+        self._last_log_time = self.get_clock().now()
+
+        self.timer = self.create_timer(1.0 / rate_hz, self._on_timer)
+        self.get_logger().info(f"APFNode ready (goal={goal_topic}, cmd_vel={cmd_vel_topic})")
+
+    def _on_scan(self, msg: LaserScan) -> None:
+        self.latest_scan = msg
+
+    def _on_odom(self, msg: Odometry) -> None:
+        p = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        self.latest_odom_pose = (p.x, p.y, _quat_to_yaw(q.x, q.y, q.z, q.w))
+
+    def _get_smooth_odom_pose(self) -> Optional[Tuple[float, float, float]]:
+        if self.latest_odom_pose is not None:
+            return self.latest_odom_pose
+        try:
+            tf = self.tf_buffer.lookup_transform(
+                self.odom_frame, self.base_frame, Time(), timeout=Duration(seconds=0.0)
+            )
+            t = tf.transform.translation
+            r = tf.transform.rotation
+            return (t.x, t.y, _quat_to_yaw(r.x, r.y, r.z, r.w))
+        except TransformException:
+            return None
+
+    def _lookup_2d_tf(self, dst_frame: str, src_frame: str) -> Optional[Tuple[float, float, float]]:
+        if dst_frame == src_frame:
+            return (0.0, 0.0, 0.0)
+        try:
+            tf = self.tf_buffer.lookup_transform(
+                dst_frame, src_frame, Time(), timeout=Duration(seconds=0.0)
+            )
+            tx = tf.transform.translation.x
+            ty = tf.transform.translation.y
+            r = tf.transform.rotation
+            return (tx, ty, _quat_to_yaw(r.x, r.y, r.z, r.w))
+        except TransformException:
+            return None
+
+    def _on_goal(self, msg: PoseStamped) -> None:
+        gx = msg.pose.position.x
+        gy = msg.pose.position.y
+        q = msg.pose.orientation
+        gyaw = _quat_to_yaw(q.x, q.y, q.z, q.w)
+        src_frame = msg.header.frame_id if msg.header.frame_id else "map"
+
+        tf_params = self._lookup_2d_tf(self.odom_frame, src_frame)
+        if tf_params is None:
+            self.get_logger().warn(f"No TF from [{src_frame}] to [{self.odom_frame}] yet.")
+            return
+
+        tx, ty, tyaw = tf_params
+        cy = math.cos(tyaw)
+        sy = math.sin(tyaw)
+        self.goal_odom_xy = (tx + cy * gx - sy * gy, ty + sy * gx + cy * gy)
+        self.goal_odom_yaw = math.atan2(math.sin(gyaw + tyaw), math.cos(gyaw + tyaw))
+        self.goal_active = True
+        self.controller.reset()
+
+        self.get_logger().info(
+            f"Locked goal in [{self.odom_frame}]: ({self.goal_odom_xy[0]:.2f}, {self.goal_odom_xy[1]:.2f})"
+        )
+
+    def _extract_obstacles_in_odom(
+        self, pose_odom: Tuple[float, float, float]
+    ) -> List[Tuple[float, float]]:
+        scan = self.latest_scan
+        if scan is None or not scan.ranges:
+            return []
+
+        scan_frame = scan.header.frame_id if scan.header.frame_id else self.base_frame
+        tf_bo = self._lookup_2d_tf(self.odom_frame, scan_frame)
+        if tf_bo is not None:
+            sx, sy, syaw = tf_bo
+        else:
+            sx, sy, syaw = pose_odom
+
+        cy = math.cos(syaw)
+        sy_sin = math.sin(syaw)
+
+        obstacles: List[Tuple[float, float]] = []
+        angle = scan.angle_min
+        inc = scan.angle_increment
+        stride = self.scan_stride
+
+        for i, rng in enumerate(scan.ranges):
+            if i % stride == 0 and math.isfinite(rng) and 0.05 <= rng <= self.max_obs_range:
+                bx = rng * math.cos(angle)
+                by = rng * math.sin(angle)
+                obstacles.append((sx + cy * bx - sy_sin * by, sy + sy_sin * bx + cy * by))
+            angle += inc
+
+        return obstacles
+
+    def _publish_stop(self) -> None:
+        self.controller.reset()
+        self.cmd_pub.publish(Twist())
+
+    def _on_timer(self) -> None:
+        if not self.goal_active or self.goal_odom_xy is None:
+            return
+
+        pose_odom = self._get_smooth_odom_pose()
+        if pose_odom is None:
+            return
+
+        obstacles = self._extract_obstacles_in_odom(pose_odom)
+        out = self.controller.compute(
+            robot_pose=pose_odom,
+            goal_xy=self.goal_odom_xy,
+            obstacles=obstacles,
+            goal_yaw=self.goal_odom_yaw,
+        )
+
+        twist = Twist()
+        twist.linear.x = float(out["vx"])
+        twist.linear.y = float(out["vy"])
+        twist.angular.z = float(out["wz"])
+        self.cmd_pub.publish(twist)
+
+        now = self.get_clock().now()
+        if (now - self._last_log_time).nanoseconds >= 1_000_000_000:
+            self._last_log_time = now
+            self.get_logger().info(
+                f"dist={float(out['dist_goal']):.2f}m min_obs={float(out['min_obs_dist']):.2f}m "
+                f"cmd=({twist.linear.x:.2f}, {twist.linear.y:.2f}, {twist.angular.z:.2f})"
+            )
+
+        if bool(out["reached"]):
+            self.goal_active = False
+            self._publish_stop()
+            self.get_logger().info("Goal reached.")
+
+    def destroy_node(self) -> bool:
+        try:
+            self._publish_stop()
+        except Exception:
+            pass
+        return super().destroy_node()
+
+
+def main(args=None) -> None:
+    rclpy.init(args=args)
+    node = APFNode()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, Exception):
+        pass
+    finally:
+        try:
+            node.destroy_node()
+        except Exception:
+            pass
+        try:
+            if rclpy.ok():
+                rclpy.shutdown()
+        except Exception:
+            pass
