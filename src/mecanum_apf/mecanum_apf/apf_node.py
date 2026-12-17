@@ -220,6 +220,14 @@ class APFNode(Node):
         self.goal_odom_xy = None
         self.goal_odom_yaw = None
 
+    def _reject_invalid_goal(self, reason: str, was_active: bool) -> None:
+        if was_active:
+            self._failsafe_stop(reason)
+        else:
+            self._clear_goal()
+            self._publish_stop()
+            self.get_logger().warn(reason)
+
     def _on_goal(self, msg: PoseStamped) -> None:
         if self.fault_latched:
             self._publish_stop()
@@ -229,19 +237,40 @@ class APFNode(Node):
             )
             return
 
+        was_active = self.goal_active
         gx = msg.pose.position.x
         gy = msg.pose.position.y
         q = msg.pose.orientation
+        vals = (gx, gy, q.x, q.y, q.z, q.w)
+        if not all(math.isfinite(v) for v in vals):
+            self._reject_invalid_goal("APF STOP: Goal contains non-finite values", was_active)
+            return
+
+        norm_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+        if norm_sq < 0.5 or norm_sq > 1.5:
+            self._reject_invalid_goal("APF STOP: Goal quaternion norm invalid", was_active)
+            return
+
         gyaw = _quat_to_yaw(q.x, q.y, q.z, q.w)
-        src_frame = msg.header.frame_id if msg.header.frame_id else "map"
+        src_frame = msg.header.frame_id.strip() if msg.header.frame_id else "map"
+        if not src_frame:
+            src_frame = "map"
+
+        if self._lookup_2d_tf(self.odom_frame, src_frame) is None:
+            self._reject_invalid_goal(
+                f"APF STOP: No TF from [{src_frame}] to [{self.odom_frame}] for goal",
+                was_active,
+            )
+            return
 
         self.goal_frame = src_frame
         self.goal_raw_xy = (gx, gy)
         self.goal_raw_yaw = gyaw
         if not self._transform_goal_to_odom():
-            self._clear_goal()
-            self._publish_stop()
-            self.get_logger().warn(f"No TF from [{src_frame}] to [{self.odom_frame}] yet.")
+            self._reject_invalid_goal(
+                f"APF STOP: Failed to transform goal from [{src_frame}] to [{self.odom_frame}]",
+                was_active,
+            )
             return
 
         self.goal_active = True
