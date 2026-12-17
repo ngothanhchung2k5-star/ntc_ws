@@ -9,6 +9,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from sensor_msgs.msg import LaserScan
+from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from mecanum_apf.apf_controller import APFController
@@ -35,8 +36,8 @@ class APFNode(Node):
         self.declare_parameter("rate_hz", 30.0)
         self.declare_parameter("scan_stride", 2)
         self.declare_parameter("max_obs_range", 1.15)
-        self.declare_parameter("scan_timeout_sec", 0.6)
-        self.declare_parameter("odom_timeout_sec", 0.5)
+        self.declare_parameter("scan_timeout_sec", 0.45)
+        self.declare_parameter("odom_timeout_sec", 0.20)
         self.declare_parameter("tf_fallback_tolerance_sec", 0.05)
 
         self.declare_parameter("k_att", 1.85)
@@ -90,6 +91,9 @@ class APFNode(Node):
         self.goal_sub = self.create_subscription(PoseStamped, goal_topic, self._on_goal, 10)
         self.odom_sub = self.create_subscription(Odometry, odom_topic, self._on_odom, 10)
         self.cmd_pub = self.create_publisher(Twist, cmd_vel_topic, 10)
+        self.reset_fault_srv = self.create_service(
+            Trigger, "/apf/reset_fault", self._on_reset_fault
+        )
 
         self.latest_scan: Optional[LaserScan] = None
         self.latest_odom_pose: Optional[Tuple[float, float, float]] = None
@@ -104,6 +108,8 @@ class APFNode(Node):
         self.goal_odom_xy: Optional[Tuple[float, float]] = None
         self.goal_odom_yaw: Optional[float] = None
         self.goal_active: bool = False
+        self.fault_latched: bool = False
+        self.fault_reason: Optional[str] = None
         self._last_log_time = self.get_clock().now()
         self._last_stop_log_time = self.get_clock().now()
         self._last_stop_reason: Optional[str] = None
@@ -206,7 +212,23 @@ class APFNode(Node):
         self.goal_odom_yaw = math.atan2(math.sin(gyaw + tyaw), math.cos(gyaw + tyaw))
         return True
 
+    def _clear_goal(self) -> None:
+        self.goal_active = False
+        self.goal_frame = None
+        self.goal_raw_xy = None
+        self.goal_raw_yaw = None
+        self.goal_odom_xy = None
+        self.goal_odom_yaw = None
+
     def _on_goal(self, msg: PoseStamped) -> None:
+        if self.fault_latched:
+            self._publish_stop()
+            self.get_logger().warn(
+                f"APF FAULT LATCHED ({self.fault_reason}): ignoring new goal. "
+                "Call /apf/reset_fault after sensors/TF recover."
+            )
+            return
+
         gx = msg.pose.position.x
         gy = msg.pose.position.y
         q = msg.pose.orientation
@@ -217,7 +239,7 @@ class APFNode(Node):
         self.goal_raw_xy = (gx, gy)
         self.goal_raw_yaw = gyaw
         if not self._transform_goal_to_odom():
-            self.goal_active = False
+            self._clear_goal()
             self._publish_stop()
             self.get_logger().warn(f"No TF from [{src_frame}] to [{self.odom_frame}] yet.")
             return
@@ -268,6 +290,10 @@ class APFNode(Node):
         ):
             return None, "APF STOP: LaserScan invalid range metadata"
 
+        expected_rays = int(round((scan.angle_max - scan.angle_min) / scan.angle_increment)) + 1
+        if expected_rays <= 1 or abs(len(scan.ranges) - expected_rays) > 2:
+            return None, "APF STOP: LaserScan inconsistent ranges length"
+
         tf_bo = self._lookup_2d_tf(self.odom_frame, scan_frame, stamp=scan_time)
         if tf_bo is None:
             return None, "APF STOP: LiDAR transform unavailable"
@@ -287,7 +313,7 @@ class APFNode(Node):
         for i, rng in enumerate(scan.ranges):
             if math.isinf(rng) and rng > 0.0:
                 valid_ray_count += 1
-            elif math.isfinite(rng) and rng >= 0.0:
+            elif math.isfinite(rng) and rng > 0.0 and scan.range_min <= rng <= scan.range_max:
                 valid_ray_count += 1
                 if i % stride == 0 and min_valid <= rng <= max_valid:
                     bx = rng * math.cos(angle)
@@ -305,6 +331,9 @@ class APFNode(Node):
         self.cmd_pub.publish(Twist())
 
     def _failsafe_stop(self, reason: str) -> None:
+        self.fault_latched = True
+        self.fault_reason = reason
+        self._clear_goal()
         self._publish_stop()
         now = self.get_clock().now()
         if (
@@ -313,25 +342,19 @@ class APFNode(Node):
         ):
             self._last_stop_reason = reason
             self._last_stop_log_time = now
-            self.get_logger().warn(reason)
+            self.get_logger().warn(f"{reason} (FAULT LATCHED)")
 
-    def _on_timer(self) -> None:
-        if not self.goal_active or self.goal_raw_xy is None:
-            return
-
-        now = self.get_clock().now()
-
+    def _validate_inputs(
+        self, now: Time
+    ) -> Tuple[Optional[Tuple[float, float, float]], Optional[List[Tuple[float, float]]], Optional[str]]:
         if self.latest_scan is None or self.last_scan_rx_time is None:
-            self._failsafe_stop("APF STOP: No LaserScan received")
-            return
+            return None, None, "APF STOP: No LaserScan received"
 
         if (now - self.last_scan_rx_time).nanoseconds > int(self.scan_timeout_sec * 1e9):
-            self._failsafe_stop("APF STOP: LaserScan timeout")
-            return
+            return None, None, "APF STOP: LaserScan timeout"
 
         if self.odom_error_reason is not None:
-            self._failsafe_stop(self.odom_error_reason)
-            return
+            return None, None, self.odom_error_reason
 
         if (
             self.last_odom_rx_time is None
@@ -340,21 +363,65 @@ class APFNode(Node):
             or abs(now.nanoseconds - self.latest_odom_stamp.nanoseconds)
             > int(self.odom_timeout_sec * 1e9)
         ):
-            self._failsafe_stop("APF STOP: Odometry timeout")
-            return
+            return None, None, "APF STOP: Odometry timeout"
 
         pose_odom = self._get_smooth_odom_pose()
         if pose_odom is None:
-            self._failsafe_stop("APF STOP: Robot pose unavailable")
+            return None, None, "APF STOP: Robot pose unavailable"
+
+        if self._lookup_2d_tf(self.odom_frame, self.base_frame) is None:
+            return None, None, "APF STOP: Base transform unavailable"
+
+        obstacles, scan_err = self._extract_obstacles_in_odom(now)
+        if obstacles is None:
+            return None, None, scan_err or "APF STOP: LiDAR data unavailable"
+
+        return pose_odom, obstacles, None
+
+    def _on_reset_fault(self, request: Trigger.Request, response: Trigger.Response) -> Trigger.Response:
+        del request
+        if not self.fault_latched:
+            self._clear_goal()
+            self._publish_stop()
+            response.success = True
+            response.message = "No active fault. Robot stopped and waiting for a new goal."
+            return response
+
+        now = self.get_clock().now()
+        _, _, err = self._validate_inputs(now)
+        if err is not None:
+            self._publish_stop()
+            response.success = False
+            response.message = f"Cannot reset fault: {err}"
+            return response
+
+        self.fault_latched = False
+        self.fault_reason = None
+        self._last_stop_reason = None
+        self._clear_goal()
+        self._publish_stop()
+        self.get_logger().info("APF fault reset succeeded. Waiting for a new goal.")
+        response.success = True
+        response.message = "Fault cleared. Robot stopped and waiting for a new goal."
+        return response
+
+    def _on_timer(self) -> None:
+        if self.fault_latched:
+            self._publish_stop()
+            return
+
+        if not self.goal_active or self.goal_raw_xy is None:
+            return
+
+        now = self.get_clock().now()
+
+        pose_odom, obstacles, err = self._validate_inputs(now)
+        if err is not None or pose_odom is None or obstacles is None:
+            self._failsafe_stop(err or "APF STOP: Sensor/TF validation failed")
             return
 
         if not self._transform_goal_to_odom() or self.goal_odom_xy is None:
             self._failsafe_stop("APF STOP: Goal transform unavailable")
-            return
-
-        obstacles, scan_err = self._extract_obstacles_in_odom(now)
-        if obstacles is None:
-            self._failsafe_stop(scan_err or "APF STOP: LiDAR data unavailable")
             return
 
         self._last_stop_reason = None
